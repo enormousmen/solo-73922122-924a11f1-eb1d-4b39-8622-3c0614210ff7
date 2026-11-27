@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产线缺陷分类器 · 双工作者混合精度训练台</title>
+<style>
+  :root {
+    --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0;
+    --muted:#94a3b8; --accent:#38bdf8; --ok:#4ade80; --warn:#fbbf24;
+    --err:#f87171; --held:#c084fc;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         background:var(--bg); color:var(--text); line-height:1.55; }
+  header { padding:18px 28px; border-bottom:1px solid var(--line);
+           background:#111c33; }
+  header h1 { margin:0 0 4px; font-size:20px; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  main { display:grid; grid-template-columns:340px 1fr; gap:18px; padding:18px 28px; }
+  @media (max-width:980px){ main{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border:1px solid var(--line);
+           border-radius:12px; padding:16px; margin-bottom:18px; }
+  .panel h2 { margin:0 0 12px; font-size:15px; color:var(--accent); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .card { background:#0f1c30; border:1px solid var(--line); border-radius:10px;
+          padding:10px 12px; }
+  .card .k { font-size:12px; color:var(--muted); }
+  .card .v { font-size:18px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px;
+           font-size:12px; font-weight:600; }
+  .badge.idle { background:#14532d; color:#bbf7d0; }
+  .badge.held { background:#581c87; color:#e9d5ff; }
+  .badge.updated { background:#1e3a8a; color:#bfdbfe; }
+  .badge.failed { background:#7f1d1d; color:#fecaca; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, select { width:100%; padding:8px 10px; border-radius:8px;
+                  border:1px solid var(--line); background:#0b1424;
+                  color:var(--text); font-size:14px; }
+  button { border:0; border-radius:8px; padding:9px 12px; font-size:13px;
+           font-weight:600; cursor:pointer; color:#0b1424; background:var(--accent); }
+  button.secondary { background:#475569; color:var(--text); }
+  button.warn { background:var(--warn); }
+  button.danger { background:var(--err); color:#fff; }
+  button.purple { background:var(--held); color:#1e1033; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .btn-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px;
+          font-variant-numeric:tabular-nums; }
+  th,td { padding:6px 8px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child,td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:500; }
+  .tag-ok { color:var(--ok); font-weight:700; }
+  .tag-bad { color:var(--err); font-weight:700; }
+  #log { max-height:300px; overflow:auto; font-size:12.5px;
+         font-family:ui-monospace,Menlo,Consolas,monospace; }
+  #log .entry { padding:4px 6px; border-bottom:1px dashed #263349; }
+  #log .warn { color:var(--warn); } #log .error { color:var(--err); }
+  #log .info { color:#bae6fd; }
+  .note { font-size:12px; color:var(--muted); margin-top:8px; }
+  .toast { position:fixed; right:24px; bottom:24px; max-width:420px;
+           background:#111c33; border:1px solid var(--line); border-radius:10px;
+           padding:12px 16px; font-size:13px; display:none; white-space:pre-line; }
+  .toast.err { border-color:var(--err); } .toast.ok { border-color:var(--ok); }
+  code { background:#0b1424; padding:1px 6px; border-radius:6px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>产线缺陷分类器 · 双工作者混合精度训练台</h1>
+  <p>Flask + NumPy · CPU 逻辑回归二分类 · 两路工作者等量分片 · FP16 梯度缩放 / 溢出减半重试 / 迟到梯度拒收</p>
+</header>
+
+<main>
+  <div>
+    <div class="panel">
+      <h2>运行状态</h2>
+      <div class="grid">
+        <div class="card"><div class="k">状态机</div>
+          <div class="v"><span id="state" class="badge idle">idle</span></div></div>
+        <div class="card"><div class="k">训练步 / 尝试</div>
+          <div class="v"><span id="round_id">0</span> / <span id="attempt_no">0</span></div></div>
+        <div class="card"><div class="k">已完成步数</div><div class="v" id="step">0</div></div>
+        <div class="card"><div class="k">缩放倍数</div><div class="v" id="scale">-</div></div>
+        <div class="card"><div class="k">学习率</div><div class="v" id="lr">-</div></div>
+        <div class="card"><div class="k">当前损失</div><div class="v" id="loss">-</div></div>
+      </div>
+      <label>权重 w（温度偏差 / 振动幅度）</label>
+      <div class="v" id="weights" style="font-size:14px">-</div>
+      <label>偏置 b</label>
+      <div class="v" id="bias" style="font-size:14px">-</div>
+      <div class="note" id="held-note"></div>
+    </div>
+
+    <div class="panel">
+      <h2>参数设置</h2>
+      <label>缩放倍数（梯度 × 倍数后转 FP16，上限 65504）</label>
+      <input id="in-scale" type="number" step="any" min="0" value="1024">
+      <div class="btn-row">
+        <button onclick="setScale()">应用倍数</button>
+        <button class="secondary" onclick="suggestScale()">取演示溢出建议值</button>
+      </div>
+      <label>学习率（SGD）</label>
+      <input id="in-lr" type="number" step="any" min="0" value="0.5">
+      <div class="btn-row"><button onclick="setLr()">应用学习率</button></div>
+      <div class="note">建议值保证：首轮溢出、减半后重试成功，可完整演示减半重算流程。</div>
+    </div>
+
+    <div class="panel">
+      <h2>训练控制</h2>
+      <label>暂扣工作者（模拟该路梯度延迟回传）</label>
+      <select id="in-hold">
+        <option value="0">工作者 0</option>
+        <option value="1">工作者 1</option>
+      </select>
+      <div class="btn-row">
+        <button onclick="stepNow(null)">单步训练（不暂扣）</button>
+        <button class="purple" onclick="stepNow(Number(document.getElementById('in-hold').value))">单步并暂扣一路</button>
+      </div>
+      <div class="btn-row">
+        <button class="secondary" id="btn-release" onclick="release()" disabled>放行暂扣梯度</button>
+        <button class="warn" id="btn-late" onclick="lateReturn()" disabled>模拟首轮迟到回传</button>
+        <button class="danger" id="btn-cancel" onclick="cancelStep()" disabled>取消本步</button>
+      </div>
+      <div class="btn-row">
+        <button class="warn" onclick="demoOverflow()">一键演示：溢出 → 减半 → 迟到拒收 → 重试更新</button>
+      </div>
+      <div class="btn-row">
+        <button class="secondary" onclick="resetAll()">重置全部状态</button>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="panel">
+      <h2>各轮尝试明细（两路 FP16 缩放结果）</h2>
+      <div id="attempts"><p class="note">暂无训练记录。</p></div>
+    </div>
+    <div class="panel">
+      <h2>事件日志</h2>
+      <div id="log"></div>
+    </div>
+    <div class="panel">
+      <h2>数据集预览（合成产线样本，两工作者等量分片）</h2>
+      <table id="dataset"><thead><tr><th>样本</th><th>温度偏差</th><th>振动幅度</th><th>标签</th></tr></thead><tbody></tbody></table>
+      <div class="note" id="shard-note"></div>
+    </div>
+  </div>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let busy = false;
+
+function toast(msg, ok=true) {
+  const t = $("toast");
+  t.textContent = msg; t.className = "toast " + (ok ? "ok" : "err");
+  t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(()=> t.style.display="none", 5000);
+}
+
+async function api(path, body) {
+  if (busy) throw new Error("上一个请求尚未结束");
+  busy = true;
+  try {
+    const resp = await fetch(path, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: body === undefined ? "{}" : JSON.stringify(body)
+    });
+    const data = await resp.json();
+    if (!data.ok) { toast(data.error, false); throw new Error(data.error); }
+    render(data);
+    return data;
+  } finally { busy = false; }
+}
+
+async function refresh() {
+  const r = await fetch("/api/state"); render(await r.json());
+}
+async function loadDataset() {
+  const r = await fetch("/api/dataset"); const d = await r.json();
+  $("dataset").querySelector("tbody").innerHTML = d.rows.map((row,i) =>
+    `<tr><td>#${i}</td><td>${row.x[0].toFixed(3)}</td><td>${row.x[1].toFixed(3)}</td>`+
+    `<td><span class="${row.y ? 'tag-bad':'tag-ok'}">${row.y ? '缺陷(1)':'合格(0)'}</span></td></tr>`
+  ).join("");
+}
+
+function render(s) {
+  const badge = $("state");
+  badge.textContent = s.state; badge.className = "badge " + s.state;
+  $("round_id").textContent = s.round_id;
+  $("attempt_no").textContent = s.attempt_no;
+  $("step").textContent = s.step;
+  $("scale").textContent = Number(s.scale).toPrecision(6).replace(/\.?0+$/,"");
+  $("lr").textContent = s.lr;
+  $("loss").textContent = s.loss.toFixed(5);
+  $("weights").textContent = s.weights.w.map(v=>v.toFixed(5)).join(" ，  ");
+  $("bias").textContent = s.bias.toFixed(5);
+  $("held-note").textContent = s.state === "held"
+    ? `工作者 ${s.held_worker} 的尝试 ${s.attempt_no} 梯度暂扣中，等待放行；旧轮迟到结果将被拒收。` : "";
+  $("shard-note").textContent =
+    `数据集共 ${s.dataset_size} 个样本：工作者 0 分得 ${s.shard_sizes[0]} 个，工作者 1 分得 ${s.shard_sizes[1]} 个（等量分片）。`;
+
+  const held = s.state === "held";
+  $("btn-release").disabled = !held;
+  $("btn-late").disabled = !held || s.attempt_no < 2;
+  $("btn-cancel").disabled = !held;
+
+  const keys = Object.keys(s.attempts).sort();
+  $("attempts").innerHTML = keys.length ? `<table><thead><tr>
+      <th>尝试</th><th>工作者</th><th>FP32 平均梯度 (gw1, gw2, gb)</th>
+      <th>×倍数后 FP16 (sw1, sw2, sb)</th><th>是否有限</th></tr></thead><tbody>` +
+    keys.flatMap(a => Object.values(s.attempts[a]).map(r =>
+      `<tr><td>${a}</td><td>工作者 ${r.worker_id}</td>`+
+      `<td style="text-align:left">${r.grad_w.map(v=>v.toFixed(5)).join(", ")}, ${r.grad_b.toFixed(5)}</td>`+
+      `<td style="text-align:left">${r.scaled_w.map(v=>v.toFixed(2)).join(", ")}, ${r.scaled_b.toFixed(2)}</td>`+
+      `<td><span class="${r.finite?'tag-ok':'tag-bad'}">${r.finite?'有限':'溢出/非有限'}</span></td></tr>`
+    )).join("") + "</tbody></table>" : `<p class="note">暂无训练记录。</p>`;
+
+  $("log").innerHTML = s.logs.map(l =>
+    `<div class="entry ${l.level}">[${l.level.toUpperCase()}] ${l.msg}</div>`).join("");
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+async function setScale(){ return api("/api/config/scale", {scale: parseFloat($("in-scale").value)}); }
+async function setLr(){ return api("/api/config/lr", {lr: parseFloat($("in-lr").value)}); }
+async function stepNow(hold){ return api("/api/train/step", {hold_worker: hold}); }
+async function release(){ return api("/api/train/release"); }
+async function cancelStep(){ return api("/api/train/cancel"); }
+async function lateReturn(){
+  const s = await api("/api/train/late", {attempt_no: 1});
+  toast("迟到回传已被拒绝：\n" + JSON.stringify(s.result, null, 1), true);
+}
+async function resetAll(){
+  $("in-scale").value = 1024; $("in-lr").value = 0.5;
+  return api("/api/reset");
+}
+async function suggestScale() {
+  const r = await (await fetch("/api/diagnostic")).json();
+  $("in-scale").value = r.suggested_scale.toFixed(1);
+  toast(`建议缩放倍数 ${r.suggested_scale.toFixed(1)}：首轮必溢出，减半后重试有限。`);
+}
+
+// 一键演示：首轮溢出 → 倍数减半 → 首轮梯度迟到被拒 → 放行重试梯度 → 成功更新
+async function demoOverflow() {
+  try {
+    const diag = await (await fetch("/api/diagnostic")).json();
+    $("in-scale").value = diag.suggested_scale.toFixed(1);
+    await setScale();
+    const hold = Number($("in-hold").value);
+    await stepNow(hold);                       // 首轮：一路暂扣，且存在溢出
+    let s = await api("/api/train/release");   // 放行首轮 → 减半重算，进入尝试 2
+    await api("/api/train/late", {attempt_no: 1});  // 首轮梯度“迟到” → 拒收
+    s = await api("/api/train/release");       // 放行尝试 2 → 更新成功
+    if (s.result.status === "updated") toast("演示完成：溢出减半重算，迟到首轮梯度被拒，重试成功并完成 SGD 更新。");
+  } catch (e) { /* 错误已通过 toast 展示 */ }
+}
+
+refresh(); loadDataset();
+</script>
+</body>
+</html>

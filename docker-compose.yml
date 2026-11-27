@@ -1,0 +1,7 @@
+services:
+  defect-classifier:
+    build: .
+    container_name: defect-classifier
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
