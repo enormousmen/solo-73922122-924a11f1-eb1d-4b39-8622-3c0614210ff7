@@ -201,3 +201,230 @@ class TestWorkerGradient(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBatchRun(unittest.TestCase):
+    """连跑批次：多步一次提交、失败即停、幂等重送、并发拒绝。"""
+
+    def _wait(self, t, commit_id, timeout=5.0):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            b = t.get_batch(commit_id)
+            if b["status"] != "running":
+                return b
+            time.sleep(0.005)
+        self.fail(f"批次 {commit_id} 超时未结束")
+
+    def test_batch_completes_all_steps_and_keeps_scale(self):
+        t = Trainer(init_scale=1.0, lr=0.5)
+        r = t.start_batch("batch-ok", 5)
+        self.assertTrue(r["created"])
+        self.assertIn(r["batch"]["status"], ("running", "completed"))
+        final = self._wait(t, "batch-ok")
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["completed_steps"], 5)
+        self.assertEqual(final["step"], 5)
+        self.assertEqual(final["stop_code"], "completed")
+        self.assertEqual(len(final["steps"]), 5)
+        self.assertTrue(all(s["status"] == "updated" for s in final["steps"]))
+        # 每步沿用上一步的倍数（未触发溢出时倍数不变）
+        self.assertEqual(final["scale"], 1.0)
+        # 步数与权重对得上：5 步就是两次手工同步步的累加
+        ref = Trainer(init_scale=1.0, lr=0.5)
+        for _ in range(5):
+            ref.begin_step(hold_worker=None)
+        np.testing.assert_allclose(t.w, ref.w, rtol=0, atol=1e-12)
+        self.assertEqual(t.step, ref.step)
+
+    def test_batch_overflow_halves_scale_and_continues(self):
+        t = Trainer(init_scale=1.0)
+        diag = t.diagnostic()
+        g_max = max(v["max_abs"] for v in diag["workers"].values())
+        scale = 1.5 * FP16_MAX / g_max
+        t.set_scale(scale)
+        t.start_batch("batch-overflow", 2)
+        with np.errstate(over="ignore"):
+            final = self._wait(t, "batch-overflow")
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["completed_steps"], 2)
+        # 第一步溢出减半，第二步沿用减半后的倍数
+        self.assertAlmostEqual(final["steps"][0]["scale_before"], scale)
+        self.assertAlmostEqual(final["steps"][0]["scale_after"], scale / 2)
+        self.assertAlmostEqual(final["steps"][1]["scale_before"], scale / 2)
+        self.assertAlmostEqual(final["scale"], scale / 2)
+        self.assertEqual(final["step"], 2)
+
+    def test_batch_stops_on_failure_keeping_progress(self):
+        t = Trainer(init_scale=1e9, lr=0.5)   # 首步两次尝试都溢出
+        w0, b0 = t.w.copy(), t.b
+        t.start_batch("batch-fail", 4)
+        with np.errstate(over="ignore"):
+            final = self._wait(t, "batch-fail")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["stop_code"], "step_failed")
+        self.assertEqual(final["completed_steps"], 0)
+        self.assertEqual(final["step"], 0)
+        np.testing.assert_array_equal(t.w, w0)
+        self.assertEqual(t.b, b0)
+        # 失败步留下了两次减半后的倍数
+        self.assertEqual(final["scale"], 1e9 / 4)
+        self.assertIn("溢出", final["stop_reason"])
+        # 失败后可以继续操作（不再忙）
+        t.set_scale(1.0)
+        t.begin_step(hold_worker=None)
+        self.assertEqual(t.step, 1)
+
+    def test_batch_failure_after_some_steps_keeps_earlier_steps(self):
+        """第一步成功、后续因倍数异常失败：保留已完成步数与权重。"""
+        t = Trainer(init_scale=1.0, lr=0.5)
+        t.start_batch("batch-mixed", 3)
+        self._wait(t, "batch-mixed")
+        step_after_batch = t.step
+        self.assertEqual(step_after_batch, 3)
+        # 用极大的倍数开第二个批次：第一步即失败，不改变已有步数与权重
+        t.set_scale(1e9)
+        w_before, b_before = t.w.copy(), t.b
+        t.start_batch("batch-mixed-2", 3)
+        with np.errstate(over="ignore"):
+            final = self._wait(t, "batch-mixed-2")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["completed_steps"], 0)
+        self.assertEqual(t.step, step_after_batch)
+        np.testing.assert_array_equal(t.w, w_before)
+        self.assertEqual(t.b, b_before)
+        self.assertEqual(final["scale"], 1e9 / 4)
+
+    def test_same_commit_and_steps_is_idempotent(self):
+        t = Trainer(init_scale=1.0, batch_step_delay=0.02)
+        first = t.start_batch("dup", 6)
+        self.assertTrue(first["created"])
+        # 运行中重送：返回原批次进度，不新增训练
+        again = t.start_batch("dup", 6)
+        self.assertFalse(again["created"])
+        self.assertEqual(again["batch"]["requested_steps"], 6)
+        final = self._wait(t, "dup")
+        # 结束后重送：返回终态
+        replay = t.start_batch("dup", 6)
+        self.assertFalse(replay["created"])
+        self.assertEqual(replay["batch"]["status"], "completed")
+        self.assertEqual(replay["batch"]["step"], final["step"])
+        self.assertEqual(t.step, 6)   # 没有被重复执行
+
+    def test_same_commit_different_steps_conflicts(self):
+        t = Trainer(init_scale=1.0)
+        t.start_batch("conflict", 3)
+        self._wait(t, "conflict")
+        from app.trainer import BatchConflict
+        with self.assertRaises(BatchConflict):
+            t.start_batch("conflict", 4)
+
+    def test_batch_rejected_while_gradient_held(self):
+        from app.trainer import TrainerBusy
+        t = Trainer(init_scale=1.0)
+        t.begin_step(hold_worker=0)
+        with self.assertRaises(TrainerBusy):
+            t.start_batch("held-batch", 2)
+        t.cancel_step()
+        t.start_batch("held-batch", 2)
+        self._wait(t, "held-batch")
+
+    def test_other_actions_busy_during_batch(self):
+        from app.trainer import TrainerBusy
+        t = Trainer(init_scale=1.0, batch_step_delay=0.05)
+        t.start_batch("busy", 10)
+        for call in (lambda: t.begin_step(hold_worker=None),
+                     lambda: t.begin_step(hold_worker=0),
+                     lambda: t.release(),
+                     lambda: t.release_late(1),
+                     lambda: t.cancel_step(),
+                     lambda: t.set_scale(2.0),
+                     lambda: t.set_lr(0.1),
+                     t.reset):
+            with self.assertRaises(TrainerBusy):
+                call()
+        self._wait(t, "busy", timeout=10)
+        # 结束后恢复可用
+        t.set_scale(2.0)
+        self.assertEqual(t.scale, 2.0)
+
+    def test_batch_progress_is_consistent(self):
+        t = Trainer(init_scale=1.0, batch_step_delay=0.03)
+        t.start_batch("consistent", 8)
+        import time
+        for _ in range(20):
+            b = t.get_batch("consistent")
+            if b["status"] != "running":
+                break
+            # 进度、累计步数、权重、倍数必须来自同一状态：
+            # 累计步数 = 起始步数 + 本批完成数
+            self.assertEqual(b["step"], b["start_step"] + b["completed_steps"])
+            self.assertEqual(len(b["steps"]), b["completed_steps"])
+            if b["steps"]:
+                last = b["steps"][-1]
+                self.assertEqual(last["step_after"], b["step"])
+                self.assertEqual(last["weights_after"], b["weights"])
+                self.assertAlmostEqual(last["scale_after"], b["scale"])
+            time.sleep(0.02)
+        final = self._wait(t, "consistent")
+        self.assertEqual(final["step"], final["start_step"] + 8)
+
+    def test_unknown_commit_raises(self):
+        from app.trainer import BatchNotFound
+        with self.assertRaises(BatchNotFound):
+            Trainer().get_batch("missing")
+
+    def test_batch_steps_bounds(self):
+        t = Trainer()
+        for bad in (1, 0, -1, 101, 1000):
+            with self.assertRaises(ValueError):
+                t.start_batch(f"bad-{bad}", bad)
+        self.assertEqual(t.step, 0)
+
+
+class TestBatchMidRunFailure(unittest.TestCase):
+    """批内第 2 步失败：已提交的第 1 步保留，后续不再执行。"""
+
+    def test_failure_after_first_step_keeps_committed_state(self):
+        from unittest import mock
+        import app.trainer as trainer_mod
+        import time
+
+        real = trainer_mod.scale_to_fp16
+        calls = {"n": 0}
+
+        def flaky(grad_w, grad_b, scale):
+            calls["n"] += 1
+            sw, sb, finite = real(grad_w, grad_b, scale)
+            # 每步首轮 2 次调用；从第 3 次调用（第 2 步首轮）起强制溢出
+            if calls["n"] > 2:
+                return sw, sb, False
+            return sw, sb, finite
+
+        t = Trainer(init_scale=1.0, lr=0.5)
+        with mock.patch.object(trainer_mod, "scale_to_fp16", side_effect=flaky):
+            t.start_batch("mid-fail", 5)
+            end = time.time() + 5
+            while time.time() < end:
+                b = t.get_batch("mid-fail")
+                if b["status"] != "running":
+                    break
+                time.sleep(0.005)
+        self.assertEqual(b["status"], "failed")
+        self.assertEqual(b["stop_code"], "step_failed")
+        self.assertEqual(b["completed_steps"], 1)
+        self.assertEqual(b["step"], 1)                 # 只提交了 1 步
+        self.assertEqual(len(b["steps"]), 2)           # 1 成功 + 1 失败
+        self.assertEqual(b["steps"][0]["status"], "updated")
+        self.assertEqual(b["steps"][1]["status"], "failed")
+        # 失败步两次溢出 → 倍数减半两次；权重与步数保持第 1 步结束时
+        self.assertEqual(b["scale"], 0.25)
+        self.assertEqual(b["weights"], b["steps"][0]["weights_after"])
+        self.assertEqual(b["step"], b["steps"][0]["step_after"])
+        # 失败步不推进步数，且之后没有第 3 步
+        self.assertEqual(b["steps"][1]["step_after"], 1)
+        self.assertEqual(t.step, 1)
+        # 权重与只跑一步的参照一致
+        ref = Trainer(init_scale=1.0, lr=0.5)
+        ref.begin_step(hold_worker=None)
+        np.testing.assert_allclose(t.w, ref.w, rtol=0, atol=1e-12)

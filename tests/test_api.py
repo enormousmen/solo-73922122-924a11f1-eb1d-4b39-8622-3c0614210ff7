@@ -96,3 +96,117 @@ class ApiSmokeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BatchApiTest(unittest.TestCase):
+    """连跑批次的 HTTP 接口：提交、查进度、幂等重送、改步数冲突、忙。"""
+
+    def setUp(self):
+        from app import web
+        # 每个用例独立应用；放慢每步，便于观察 running 与忙状态
+        self.app = web.create_app()
+        self.client = self.app.test_client()
+        self._patch_delay()
+
+    def _patch_delay(self):
+        for cell in self.app.view_functions.values():
+            closure = getattr(cell, "__closure__", None) or ()
+            for c in closure:
+                v = c.cell_contents
+                if type(v).__name__ == "Trainer":
+                    v.batch_step_delay = 0.02
+
+    def post(self, path, body=None, expect=200):
+        r = self.client.post(path, json=body or {})
+        data = r.get_json()
+        self.assertEqual(r.status_code, expect, data)
+        return data
+
+    def get(self, path, expect=200):
+        r = self.client.get(path)
+        data = r.get_json()
+        self.assertEqual(r.status_code, expect, data)
+        return data
+
+    def _wait(self, commit_id):
+        import time
+        for _ in range(500):
+            d = self.get(f"/api/train/batch/{commit_id}")
+            if d["batch"]["status"] != "running":
+                return d["batch"]
+            time.sleep(0.01)
+        self.fail("批次超时")
+
+    def test_batch_endpoint_completes(self):
+        d = self.post("/api/train/batch", {"commit_id": "api-1", "steps": 5})
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["created"])
+        self.assertIn(d["batch"]["status"], ("running", "completed"))
+        final = self._wait("api-1")
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["completed_steps"], 5)
+        self.assertEqual(final["step"], 5)
+
+    def test_batch_steps_validation(self):
+        for bad in (1, 101):
+            d = self.post("/api/train/batch", {"commit_id": "bad", "steps": bad},
+                          expect=400)
+            self.assertFalse(d["ok"])
+        d = self.post("/api/train/batch", {"commit_id": "bad", "steps": "5"},
+                      expect=400)
+        self.assertFalse(d["ok"])
+        d = self.post("/api/train/batch", {"steps": 5}, expect=400)
+        self.assertFalse(d["ok"])
+
+    def test_batch_replay_and_conflict_http(self):
+        self.post("/api/train/batch", {"commit_id": "api-dup", "steps": 4})
+        again = self.post("/api/train/batch", {"commit_id": "api-dup", "steps": 4})
+        self.assertFalse(again["created"])
+        final = self._wait("api-dup")
+        self.assertEqual(final["step"], 4)
+        replay = self.post("/api/train/batch", {"commit_id": "api-dup", "steps": 4})
+        self.assertFalse(replay["created"])
+        self.assertEqual(replay["batch"]["status"], "completed")
+        self.assertEqual(replay["batch"]["step"], final["step"])
+        conflict = self.post("/api/train/batch",
+                             {"commit_id": "api-dup", "steps": 5}, expect=409)
+        self.assertFalse(conflict["ok"])
+
+    def test_busy_and_held_rejections_http(self):
+        self.post("/api/train/batch", {"commit_id": "api-busy", "steps": 10})
+        # 连跑期间单步/调参/重置 → 409
+        self.post("/api/train/step", {}, expect=409)
+        self.post("/api/config/scale", {"scale": 2}, expect=409)
+        self.post("/api/config/lr", {"lr": 0.1}, expect=409)
+        self.post("/api/reset", {}, expect=409)
+        self._wait("api-busy")
+
+        # 暂扣梯度未放行 → 拒绝开批
+        held = self.post("/api/train/step", {"hold_worker": 0})
+        self.assertEqual(held["state"], "held")
+        d = self.post("/api/train/batch", {"commit_id": "api-held", "steps": 2},
+                      expect=409)
+        self.assertFalse(d["ok"])
+        self.post("/api/train/cancel")
+
+    def test_batch_failure_stop_reason_over_http(self):
+        self.post("/api/config/scale", {"scale": 1e9})
+        self.post("/api/train/batch", {"commit_id": "api-fail", "steps": 3})
+        final = self._wait("api-fail")
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["stop_code"], "step_failed")
+        self.assertIn("溢出", final["stop_reason"])
+        self.assertEqual(final["step"], 0)
+        self.assertEqual(final["scale"], 1e9 / 4)
+
+    def test_unknown_batch_404(self):
+        self.get("/api/train/batch/nope", expect=404)
+
+    def test_offline_browser_does_not_stop_training(self):
+        """提交后不再发起任何请求（模拟浏览器断线），批次仍会推进到终态。"""
+        import time
+        self.post("/api/train/batch", {"commit_id": "api-offline", "steps": 6})
+        time.sleep(0.6)
+        final = self._wait("api-offline")
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["step"], 6)

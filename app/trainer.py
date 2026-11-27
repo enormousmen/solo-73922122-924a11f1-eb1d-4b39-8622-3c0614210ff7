@@ -10,10 +10,20 @@
   5. 重试（第二轮）仍溢出：宣告本步失败，权重与步数保持不变。
   6. 可暂扣某一路首次算出的梯度；之后“迟到”的首轮梯度因轮次/尝试号过期，
      不能参与任何更新。
+
+连跑批次（需求新增）：
+  - 一次提交 N 步（2～100）与提交号，后台线程按上面的同步单步规则逐步推进；
+    每步沿用上一步结束时的缩放倍数，批内不再为每步构建完整状态快照。
+  - 任一步失败即停止：已完成的权重/步数保留，失败步留下的缩放倍数保留。
+  - 批次进行中拒绝开新步、暂扣/放行/取消、调参和重置（TrainerBusy）。
+  - 进度可按提交号查询；稳定快照里的“本批完成数/累计步数/权重/倍数”取自同一状态。
+  - 同一提交号重复提交步数相同 → 返回原批次进度或终态；步数不同 → BatchConflict。
+  - 暂扣梯度未放行时不允许开批。
 """
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -26,6 +36,44 @@ from .classifier import (
     shard_avg_gradient,
     unscale_fp16,
 )
+
+BATCH_MIN_STEPS = 2
+BATCH_MAX_STEPS = 100
+
+
+class TrainerBusy(RuntimeError):
+    """连跑批次进行中，其他训练/调参/重置动作被拒绝。"""
+
+
+class BatchConflict(ValueError):
+    """同一提交号被以不同步数重复提交。"""
+
+
+class BatchNotFound(KeyError):
+    """服务进程内不存在该提交号的批次。"""
+
+
+@dataclass
+class BatchRecord:
+    """一次连跑批次的进程内记录（保留终态，供同提交号幂等查询）。"""
+
+    commit_id: str
+    requested_steps: int
+    start_step: int
+    start_scale: float
+    created_at: float
+    status: str = "running"            # running / completed / failed
+    completed_steps: int = 0           # 本批成功更新的步数
+    stop_code: str | None = None       # completed / step_failed / internal_error
+    stop_reason: str | None = None
+    steps: list[dict] = field(default_factory=list)
+    final_step: int = 0
+    final_scale: float = 0.0
+    final_weights: dict | None = None
+    final_round_id: int = 0
+    final_attempt_no: int = 0
+    updated_at: float = 0.0
+    finished_at: float | None = None
 
 
 @dataclass
@@ -54,7 +102,7 @@ class WorkerResult:
 
 class Trainer:
     def __init__(self, init_scale: float = 1024.0, lr: float = 0.5,
-                 n_per_class: int = 24):
+                 n_per_class: int = 24, batch_step_delay: float = 0.0):
         self._lock = threading.RLock()
         self.x, self.y = build_dataset(n_per_class=n_per_class)
         n = self.x.shape[0]
@@ -88,6 +136,14 @@ class Trainer:
         self.logs: list[dict] = []
         self.last_action: dict | None = None
 
+        # 连跑批次
+        self.batch: BatchRecord | None = None   # 正在运行的批次（一次最多一个）
+        # 提交号 → 批次记录；同一服务进程内永久保留，保证重复提交永远返回原批次
+        self._batches: dict[str, BatchRecord] = {}
+        self.last_batch_id: str | None = None   # 最近一个已结束批次，供页面回看
+        # 每步之间的可配置间隔，仅用于演示/测试“运行中查询进度”
+        self.batch_step_delay = max(0.0, float(batch_step_delay))
+
     # ------------------------------------------------------------------ #
     # 日志与快照
     # ------------------------------------------------------------------ #
@@ -98,8 +154,12 @@ class Trainer:
 
     def snapshot(self) -> dict:
         with self._lock:
+            # 连跑期间对外展示 running（内部状态机仍是 idle/held，不放宽任何校验）
+            shown_state = ("running"
+                           if self.batch is not None and self.state == "idle"
+                           else self.state)
             return {
-                "state": self.state,
+                "state": shown_state,
                 "round_id": self.round_id,
                 "attempt_no": self.attempt_no,
                 "step": self.step,
@@ -116,7 +176,20 @@ class Trainer:
                 },
                 "last_action": self.last_action,
                 "logs": list(self.logs),
+                "batch": self._running_batch_summary_locked(),
+                "last_batch_id": self.last_batch_id,
             }
+
+    def _running_batch_summary_locked(self) -> dict | None:
+        rec = self.batch
+        if rec is None:
+            return None
+        return {
+            "commit_id": rec.commit_id,
+            "status": rec.status,
+            "requested_steps": rec.requested_steps,
+            "completed_steps": rec.completed_steps,
+        }
 
     def dataset_preview(self, limit: int = 8) -> dict:
         with self._lock:
@@ -128,7 +201,6 @@ class Trainer:
                     for i in range(min(limit, self.x.shape[0]))
                 ],
             }
-
     def diagnostic(self) -> dict:
         """返回当前权重下两路原始梯度的幅度信息，并给出演示用缩放倍数建议。
 
@@ -212,8 +284,15 @@ class Trainer:
         return "overflow"
 
     # ------------------------------------------------------------------ #
-    # 对外动作
+    # 对外动作（单步）
     # ------------------------------------------------------------------ #
+    def _ensure_batch_idle_locked(self) -> None:
+        if self.batch is not None:
+            raise TrainerBusy(
+                f"连跑批次 {self.batch.commit_id} 仍在进行"
+                f"（{self.batch.completed_steps}/{self.batch.requested_steps}），"
+                "完成前不能进行其他训练、调参或重置")
+
     def begin_step(self, hold_worker: int | None) -> dict:
         """开始一个训练步。
 
@@ -221,17 +300,15 @@ class Trainer:
         hold_worker=0/1：该路首轮（及重试轮）梯度被暂扣，等待 release 放行。
         """
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state == "held":
                 raise ValueError(
                     f"工作者 {self.held_worker} 的梯度仍被暂扣，请先放行或取消本步")
             if hold_worker is not None and hold_worker not in (0, 1):
                 raise ValueError("hold_worker 只能是 0 或 1")
 
-            self.round_id += 1
-            self.attempt_no = 1
-            self.attempts = {}
+            self._begin_round_locked()
             self.held_worker = hold_worker
-            self.last_action = None
 
             if hold_worker is None:
                 # 同步模式：最多两轮尝试，全部在本次请求内完成
@@ -252,6 +329,13 @@ class Trainer:
                 "held_worker": hold_worker,
                 "held_result": held.to_dict(),
             }
+
+    def _begin_round_locked(self) -> None:
+        self.round_id += 1
+        self.attempt_no = 1
+        self.attempts = {}
+        self.held_worker = None
+        self.last_action = None
 
     def _run_synchronous(self) -> dict:
         for attempt in (1, 2):
@@ -293,6 +377,7 @@ class Trainer:
         若暂扣状态已因重试进入下一轮尝试，旧的首轮结果即为“迟到”，拒绝参与。
         """
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state != "held":
                 raise ValueError("当前没有被暂扣的梯度")
             assert self.held_worker is not None
@@ -338,6 +423,7 @@ class Trainer:
         迟到梯度一律拒绝，不参与更新。
         """
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state != "held":
                 raise ValueError("当前没有暂扣中的训练步，无法演示迟到回传")
             target = attempt_no if attempt_no is not None else 1
@@ -364,6 +450,7 @@ class Trainer:
     def cancel_step(self) -> dict:
         """取消暂扣中的训练步：丢弃全部中间结果，权重/步数/倍数不变。"""
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state != "held":
                 raise ValueError("当前没有暂扣中的训练步")
             rid = self.round_id
@@ -376,6 +463,7 @@ class Trainer:
 
     def set_scale(self, scale: float) -> dict:
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state == "held":
                 raise ValueError("训练步进行中（梯度暂扣），不能修改缩放倍数")
             if not np.isfinite(scale) or scale <= 0:
@@ -387,6 +475,7 @@ class Trainer:
 
     def set_lr(self, lr: float) -> dict:
         with self._lock:
+            self._ensure_batch_idle_locked()
             if not np.isfinite(lr) or lr <= 0:
                 raise ValueError("学习率必须是正数")
             self.lr = float(lr)
@@ -394,6 +483,7 @@ class Trainer:
 
     def reset(self) -> dict:
         with self._lock:
+            self._ensure_batch_idle_locked()
             if self.state == "held":
                 raise ValueError("训练步进行中（梯度暂扣），请先放行或取消")
             self.w = self.init_w.copy()
@@ -409,3 +499,240 @@ class Trainer:
             self.last_action = None
             self._log("info", "已重置：权重、步数、缩放倍数恢复初始值")
             return self.snapshot()
+
+    # ------------------------------------------------------------------ #
+    # 连跑批次
+    # ------------------------------------------------------------------ #
+    def start_batch(self, commit_id: str, steps: int) -> dict:
+        """提交一个连跑批次；重复提交按提交号幂等。
+
+        返回值：{"created": bool, "batch": 批次进度/终态}。
+        - 同一提交号、同一步数：返回原批次的当前进度或终态（不重复训练）。
+        - 同一提交号、不同步数：抛出 BatchConflict。
+        - 暂扣梯度未放行 / 已有批次在跑：拒绝开批。
+        """
+        if not isinstance(commit_id, str) or not commit_id.strip():
+            raise ValueError("commit_id 必须是非空字符串")
+        commit_id = commit_id.strip()
+        if isinstance(steps, bool) or not isinstance(steps, int):
+            raise ValueError("steps 必须是整数")
+        if steps < BATCH_MIN_STEPS or steps > BATCH_MAX_STEPS:
+            raise ValueError(
+                f"steps 必须在 {BATCH_MIN_STEPS}～{BATCH_MAX_STEPS} 之间")
+
+        with self._lock:
+            existing = self._batches.get(commit_id)
+            if existing is not None:
+                if existing.requested_steps != steps:
+                    raise BatchConflict(
+                        f"提交号 {commit_id} 已提交 {existing.requested_steps} 步，"
+                        f"本次为 {steps} 步，步数不一致")
+                return {"created": False, "batch": self._batch_view_locked(existing)}
+
+            self._ensure_batch_idle_locked()
+            if self.state == "held":
+                raise TrainerBusy(
+                    f"工作者 {self.held_worker} 的梯度仍被暂扣，请先放行或取消，"
+                    "之后才能开批")
+            if self.step + steps > 10 ** 9:
+                raise ValueError("累计步数过大")
+
+            now = time.time()
+            rec = BatchRecord(
+                commit_id=commit_id,
+                requested_steps=steps,
+                start_step=self.step,
+                start_scale=self.scale,
+                created_at=now,
+                updated_at=now,
+            )
+            self._batches[commit_id] = rec
+            self.batch = rec
+            self._log("info",
+                      f"连跑批次 {commit_id} 开始：共 {steps} 步，"
+                      f"起始步数={self.step}，起始倍数={self.scale:g}")
+            # 立即在请求线程内推进第一步，保证提交返回时已有可查询的进度
+            try:
+                self._advance_batch_locked(rec)
+            except BaseException as exc:
+                rec.status = "failed"
+                rec.stop_code = "internal_error"
+                rec.stop_reason = f"批次内部错误：{exc!r}"
+                self._snapshot_batch_state_locked(rec)
+                rec.finished_at = rec.updated_at = time.time()
+                self.batch = None
+                self.last_batch_id = commit_id
+                self._log("error",
+                          f"连跑批次 {commit_id} 首步内部错误：{exc!r}")
+            if rec.status == "running":
+                threading.Thread(
+                    target=self._run_batch,
+                    args=(rec,),
+                    name=f"batch-{commit_id}",
+                    daemon=True,
+                ).start()
+            result = {"created": True, "batch": self._batch_view_locked(rec)}
+        return result
+
+    def _run_batch(self, rec: BatchRecord) -> None:
+        """后台线程：逐步推进批次；浏览器断线也不影响训练。"""
+        try:
+            while True:
+                if self.batch_step_delay:
+                    time.sleep(self.batch_step_delay)
+                with self._lock:
+                    if rec.status != "running":
+                        return
+                    self._advance_batch_locked(rec)
+                    if rec.status != "running":
+                        return
+        except BaseException as exc:  # 记录异常终止原因，避免批次永远停在 running
+            with self._lock:
+                if rec.status == "running":
+                    rec.status = "failed"
+                    rec.stop_code = "internal_error"
+                    rec.stop_reason = f"批次内部错误：{exc!r}"
+                    self._snapshot_batch_state_locked(rec)
+                    rec.finished_at = time.time()
+                    rec.updated_at = rec.finished_at
+                    self.batch = None
+                    self.last_batch_id = rec.commit_id
+                    self._log("error",
+                              f"连跑批次 {rec.commit_id} 内部错误终止：{exc!r}")
+
+    def _advance_batch_locked(self, rec: BatchRecord) -> None:
+        """在锁内推进一整步（沿用现有同步单步规则）。
+
+        批内不做完整状态快照：直接复用 _compute_attempt/_resolve_attempt，
+        不调用 bce_loss，也不序列化 attempts。
+        """
+        if rec.status != "running":
+            return
+        round_id_before = self.round_id
+        self._begin_round_locked()
+        scale_before = self.scale
+        with np.errstate(over="ignore"):
+            outcome = self._run_synchronous()
+
+        step_result = {
+            "index": rec.completed_steps + 1,
+            "round_id": self.round_id,
+            "status": outcome["status"],
+            "attempt_no": outcome["attempt_no"],
+            "scale_before": float(scale_before),
+            "scale_after": float(self.scale),
+            "step_after": int(self.step),
+            "weights_after": {"w": [float(v) for v in self.w],
+                              "b": float(self.b)},
+        }
+        if outcome["status"] == "updated":
+            rec.completed_steps += 1
+            rec.steps.append(step_result)
+            rec.updated_at = time.time()
+            # 日志每步至少一条，但合并成一行，避免百步批次把日志刷满
+            if (rec.completed_steps == 1 or rec.completed_steps % 10 == 0
+                    or rec.completed_steps == rec.requested_steps
+                    or scale_before != self.scale):
+                self._log("info",
+                          f"连跑批次 {rec.commit_id} 进度 "
+                          f"{rec.completed_steps}/{rec.requested_steps}："
+                          f"累计步数={self.step}，倍数={self.scale:g}")
+
+        if outcome["status"] == "failed":
+            rec.steps.append(step_result)
+            rec.status = "failed"
+            rec.stop_code = "step_failed"
+            rec.stop_reason = (
+                f"第 {rec.completed_steps + 1} 步（轮次 {round_id_before + 1}）"
+                f"两轮尝试均溢出，按规则停止；已完成的 {rec.completed_steps} 步"
+                f"权重与步数保留，失败步留下的缩放倍数 {self.scale:g} 保留")
+            self._log("error",
+                      f"连跑批次 {rec.commit_id} 在第 "
+                      f"{rec.completed_steps + 1} 步失败，停止："
+                      f"{rec.stop_reason}")
+            self._finish_batch_locked(rec)
+            return
+
+        if rec.completed_steps >= rec.requested_steps:
+            rec.status = "completed"
+            rec.stop_code = "completed"
+            rec.stop_reason = (
+                f"已完成全部 {rec.requested_steps} 步，"
+                f"累计步数={self.step}，倍数={self.scale:g}")
+            self._log("info",
+                      f"连跑批次 {rec.commit_id} 完成：{rec.requested_steps} 步，"
+                      f"累计步数={self.step}")
+            self._finish_batch_locked(rec)
+
+    def _finish_batch_locked(self, rec: BatchRecord) -> None:
+        rec.finished_at = time.time()
+        rec.updated_at = rec.finished_at
+        self._snapshot_batch_state_locked(rec)
+        self.batch = None
+        self.last_batch_id = rec.commit_id
+
+    def _snapshot_batch_state_locked(self, rec: BatchRecord) -> None:
+        rec.final_step = int(self.step)
+        rec.final_scale = float(self.scale)
+        rec.final_weights = {"w": [float(v) for v in self.w],
+                             "b": float(self.b)}
+        rec.final_round_id = self.round_id
+        rec.final_attempt_no = self.attempt_no
+
+    def _batch_view_locked(self, rec: BatchRecord) -> dict:
+        """批次进度/终态视图；进度与权重/倍数取自同一持锁时刻。"""
+        if rec.status == "running":
+            completed = rec.completed_steps
+            step_now = int(self.step)
+            scale_now = float(self.scale)
+            weights_now = {"w": [float(v) for v in self.w],
+                           "b": float(self.b)}
+            round_now = self.round_id
+            attempt_now = self.attempt_no
+        else:
+            completed = rec.completed_steps
+            step_now = rec.final_step
+            scale_now = rec.final_scale
+            weights_now = rec.final_weights
+            round_now = rec.final_round_id
+            attempt_now = rec.final_attempt_no
+        return {
+            "commit_id": rec.commit_id,
+            "status": rec.status,
+            "requested_steps": rec.requested_steps,
+            "completed_steps": completed,
+            "remaining_steps": max(0, rec.requested_steps - completed)
+            if rec.status == "running" else 0,
+            "start_step": rec.start_step,
+            "start_scale": rec.start_scale,
+            "step": step_now,
+            "scale": scale_now,
+            "weights": weights_now,
+            "round_id": round_now,
+            "attempt_no": attempt_now,
+            "stop_code": rec.stop_code,
+            "stop_reason": rec.stop_reason,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+            "finished_at": rec.finished_at,
+            "steps": list(rec.steps),
+        }
+
+    def get_batch(self, commit_id: str) -> dict:
+        """按提交号查询批次进度或终态。"""
+        if not isinstance(commit_id, str) or not commit_id.strip():
+            raise ValueError("commit_id 必须是非空字符串")
+        commit_id = commit_id.strip()
+        with self._lock:
+            rec = self._batches.get(commit_id)
+            if rec is None:
+                raise BatchNotFound(commit_id)
+            return self._batch_view_locked(rec)
+
+    def batch_status(self) -> dict:
+        with self._lock:
+            return {
+                "running": None if self.batch is None
+                else self._running_batch_summary_locked(),
+                "records": len(self._batches),
+            }

@@ -58,6 +58,14 @@
   #log .warn { color:var(--warn); } #log .error { color:var(--err); }
   #log .info { color:#bae6fd; }
   .note { font-size:12px; color:var(--muted); margin-top:8px; }
+  .badge.running { background:#78350f; color:#fde68a; }  .badge.completed { background:#14532d; color:#bbf7d0; }
+  .badge.batch-failed { background:#7f1d1d; color:#fecaca; }
+  .progress { height:10px; background:#0b1424; border:1px solid var(--line);
+              border-radius:999px; overflow:hidden; margin-top:8px; }
+  .progress > div { height:100%; width:0; background:var(--accent);
+                    transition:width .2s ease; }
+  #batch-steps { max-height:320px; overflow:auto; }
+  .inline { display:grid; grid-template-columns:1fr 120px; gap:10px; align-items:end; }
   .toast { position:fixed; right:24px; bottom:24px; max-width:420px;
            background:#111c33; border:1px solid var(--line); border-radius:10px;
            padding:12px 16px; font-size:13px; display:none; white-space:pre-line; }
@@ -129,9 +137,34 @@
         <button class="secondary" onclick="resetAll()">重置全部状态</button>
       </div>
     </div>
+
+    <div class="panel">
+      <h2>连跑批次（2～100 步 · 一次提交）</h2>
+      <label>提交号（同一提交号+步数重送只返回原批次，改步数报冲突）</label>
+      <div class="inline">
+        <input id="in-commit" type="text" placeholder="例如 run-20261127-a">
+        <button onclick="newCommit()">新提交号</button>
+      </div>
+      <label>步数（2～100）</label>
+      <div class="inline">
+        <input id="in-batch-steps" type="number" min="2" max="100" step="1" value="10">
+        <button id="btn-batch" onclick="startBatch()">开始连跑</button>
+      </div>
+      <div class="btn-row">
+        <button class="secondary" onclick="trackBatch($('in-commit').value.trim())">按提交号查询进度</button>
+      </div>
+      <div class="note">服务端后台推进，浏览器断线后仍继续；连跑结束前其他训练、调参、重置会返回忙。</div>
+      <div id="batch-main" style="margin-top:12px"></div>
+    </div>
   </div>
 
   <div>
+    <div class="panel" id="batch-panel">
+      <h2>连跑结果与停止原因</h2>
+      <div id="batch-head"><p class="note">尚未提交连跑批次。</p></div>
+      <div class="progress"><div id="batch-bar"></div></div>
+      <div id="batch-steps"></div>
+    </div>
     <div class="panel">
       <h2>各轮尝试明细（两路 FP16 缩放结果）</h2>
       <div id="attempts"><p class="note">暂无训练记录。</p></div>
@@ -170,7 +203,7 @@ async function api(path, body) {
     });
     const data = await resp.json();
     if (!data.ok) { toast(data.error, false); throw new Error(data.error); }
-    render(data);
+    if (data.result || data.state !== undefined) render(data);
     return data;
   } finally { busy = false; }
 }
@@ -196,7 +229,22 @@ function render(s) {
   $("lr").textContent = s.lr;
   $("loss").textContent = s.loss.toFixed(5);
   $("weights").textContent = s.weights.w.map(v=>v.toFixed(5)).join(" ，  ");
-  $("bias").textContent = s.bias.toFixed(5);
+  $("bias").textContent = s.weights.b.toFixed(5);
+  const b = s.batch;
+  $("btn-batch").disabled = !!b;
+  $("btn-batch").textContent = b ? `连跑中 ${b.completed_steps}/${b.requested_steps}` : "开始连跑";
+  $("batch-main").innerHTML = b
+    ? `<div class="note">进行中：提交号 <code>${b.commit_id}</code>，
+       ${b.completed_steps}/${b.requested_steps} 步。结束前其他训练/调参/重置会返回忙。</div>`
+    : "";
+  // 页面刷新/重开时若仍有批次在跑，自动续上进度轮询（只保留一个轮询定时器）；
+  // 若最近有已结束批次，回看它的终态与停止原因
+  if (b && pollTimer === null) scheduleTrack(b.commit_id);
+  else if (!b && s.last_batch_id && !autoLoadedLast) {
+    autoLoadedLast = true;
+    bViewed = s.last_batch_id;
+    trackBatch(s.last_batch_id);
+  }
   $("held-note").textContent = s.state === "held"
     ? `工作者 ${s.held_worker} 的尝试 ${s.attempt_no} 梯度暂扣中，等待放行；旧轮迟到结果将被拒收。` : "";
   $("shard-note").textContent =
@@ -206,6 +254,10 @@ function render(s) {
   $("btn-release").disabled = !held;
   $("btn-late").disabled = !held || s.attempt_no < 2;
   $("btn-cancel").disabled = !held;
+  document.querySelectorAll('button[onclick^="stepNow"], ' +
+    'button[onclick="setScale()"], button[onclick="setLr()"], ' +
+    'button[onclick="resetAll()"], button[onclick="demoOverflow()"]')
+    .forEach(el => { el.disabled = !!b; });
 
   const keys = Object.keys(s.attempts).sort();
   $("attempts").innerHTML = keys.length ? `<table><thead><tr>
@@ -241,6 +293,100 @@ async function suggestScale() {
   $("in-scale").value = r.suggested_scale.toFixed(1);
   toast(`建议缩放倍数 ${r.suggested_scale.toFixed(1)}：首轮必溢出，减半后重试有限。`);
 }
+
+// ---------------- 连跑批次 ----------------
+let pollTimer = null;       // 当前唯一的进度轮询定时器
+let bViewed = null;         // 已回看过的最近批次，避免刷新循环
+let autoLoadedLast = false; // 页面首次加载时自动回看最近批次（只做一次）
+function newCommit() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  $("in-commit").value = `run-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-` +
+    `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-` +
+    Math.random().toString(36).slice(2, 6);
+}
+
+async function startBatch() {
+  const commitId = $("in-commit").value.trim();
+  const steps = parseInt($("in-batch-steps").value, 10);
+  if (!commitId) { toast("请先填写提交号", false); return; }
+  if (!Number.isInteger(steps) || steps < 2 || steps > 100) {
+    toast("步数必须是 2～100 的整数", false); return;
+  }
+  try {
+    const data = await api("/api/train/batch", {commit_id: commitId, steps});
+    bViewed = commitId;
+    renderBatch(data.batch);
+    if (data.batch.status === "running") {
+      await refresh();          // 让运行状态与按钮禁用立即生效
+      scheduleTrack(commitId);
+    }
+    toast(data.created ? `已提交连跑批次 ${commitId}（${steps} 步）`
+                      : `提交号 ${commitId} 已存在，返回原批次进度/终态`);
+  } catch (e) { /* toast 已提示 */ }
+}
+
+async function trackBatch(commitId) {
+  commitId = (commitId || "").trim();
+  if (!commitId) { toast("请先填写提交号", false); return; }
+  try {
+    const r = await fetch(`/api/train/batch/${encodeURIComponent(commitId)}`);
+    const data = await r.json();
+    if (!data.ok) { toast(data.error, false); return; }
+    bViewed = commitId;
+    renderBatch(data.batch);
+    if (data.batch.status === "running") scheduleTrack(commitId);
+    else refresh();
+  } catch (e) { toast("查询进度失败：" + e.message, false); }
+}
+
+function scheduleTrack(commitId) {
+  if (pollTimer !== null) return;      // 已有轮询在跑，避免多个定时器叠加
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    await trackBatch(commitId);
+    await refresh();
+  }, 400);
+}
+
+function renderBatch(b) {
+  if (!b) return;
+  const labels = {running:"运行中", completed:"已完成", failed:"已停止"};
+  const cls = b.status === "running" ? "running"
+            : b.status === "completed" ? "completed" : "batch-failed";
+  $("batch-head").innerHTML =
+    `<div class="grid">
+       <div class="card"><div class="k">提交号</div>
+         <div class="v" style="font-size:13px">${b.commit_id}</div></div>
+       <div class="card"><div class="k">状态</div>
+         <div class="v"><span class="badge ${cls}">${labels[b.status] || b.status}</span></div></div>
+       <div class="card"><div class="k">本批完成 / 提交步数</div>
+         <div class="v">${b.completed_steps} / ${b.requested_steps}</div></div>
+       <div class="card"><div class="k">累计步数</div><div class="v">${b.step}</div></div>
+       <div class="card"><div class="k">当前倍数</div>
+         <div class="v">${Number(b.scale).toExponential(4)}</div></div>
+       <div class="card"><div class="k">权重 w / b</div>
+         <div class="v" style="font-size:13px">[${b.weights.w.map(v=>v.toFixed(4)).join(", ")}] / ${b.weights.b.toFixed(4)}</div></div>
+     </div>
+     ${b.stop_reason ? `<div class="note"><b>停止原因：</b>${b.stop_reason}` +
+        `${b.stop_code ? `（<code>${b.stop_code}</code>）` : ""}</div>` : ""}`;
+  const pct = b.requested_steps ? (100 * b.completed_steps / b.requested_steps) : 0;
+  $("batch-bar").style.width = `${pct}%`;
+  $("batch-steps").innerHTML = b.steps && b.steps.length ? `<table><thead><tr>
+      <th>步</th><th>轮次</th><th>结果</th><th>尝试</th>
+      <th>前倍数</th><th>后倍数</th><th>累计步数</th></tr></thead><tbody>` +
+    b.steps.map(s =>
+      `<tr><td>${s.index}</td><td>${s.round_id}</td>
+        <td><span class="${s.status==='updated'?'tag-ok':'tag-bad'}">${
+          s.status==='updated'?'更新成功':'失败（已停止）'}</span></td>
+        <td>${s.attempt_no}</td>
+        <td style="text-align:left">${Number(s.scale_before).toExponential(3)}</td>
+        <td style="text-align:left">${Number(s.scale_after).toExponential(3)}</td>
+        <td>${s.step_after}</td></tr>`).join("") +
+    "</tbody></table>" : `<p class="note">${b.status==='running' ? '等待第一步完成…' : '无步骤记录。'}</p>`;
+}
+
+refresh(); loadDataset(); newCommit();
 
 // 一键演示：首轮溢出 → 倍数减半 → 首轮梯度迟到被拒 → 放行重试梯度 → 成功更新
 async function demoOverflow() {
